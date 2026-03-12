@@ -126,7 +126,7 @@ impl NodeNetworkInterface {
 	pub fn node_metadata(&self, node_id: &NodeId, network_path: &[NodeId]) -> Option<&DocumentNodeMetadata> {
 		let network_metadata = self.network_metadata(network_path)?;
 		let Some(node_metadata) = network_metadata.persistent_metadata.node_metadata.get(node_id) else {
-			log::error!("Could not get node metadata for node {node_id} in network {network_path:?}");
+			log::warn!("Could not get node metadata for node {node_id} in network {network_path:?}");
 			return None;
 		};
 		Some(node_metadata)
@@ -1998,6 +1998,52 @@ impl NodeNetworkInterface {
 		Some(outward_wires)
 	}
 
+	pub fn get_downstream_modifiers(&mut self, layer_node: NodeId, network_path: &[NodeId]) -> Vec<NodeId> {
+        let mut modifiers = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![(layer_node, false)];
+
+        while let Some((current_node, is_expanded)) = stack.pop() {
+            if is_expanded {
+                if current_node != layer_node {
+                    modifiers.push(current_node);
+                }
+                continue;
+            }
+
+            if !visited.insert(current_node) {
+                continue;
+            }
+
+            stack.push((current_node, true));
+
+            // Fetch downstream connections
+            let mut next_nodes = Vec::new();
+            if let Some(wires) = self.outward_wires(network_path) {
+                for (output_connector, inputs) in wires {
+                    if output_connector.node_id() == Some(current_node) {
+                        for input in inputs {
+                            if let Some(next_node) = input.node_id() {
+                                next_nodes.push(next_node);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Add valid children to the stack to be processed
+            for next_node in next_nodes {
+                if self.is_layer(&next_node, network_path) {
+                    continue;
+                }
+                stack.push((next_node, false));
+            }
+        }
+
+        modifiers.reverse();
+        modifiers
+    }
+
 	fn load_outward_wires(&mut self, network_path: &[NodeId]) {
 		let mut outward_wires = HashMap::new();
 		let Some(network) = self.nested_network(network_path) else {
@@ -2240,7 +2286,7 @@ impl NodeNetworkInterface {
 			Previewing::No => false,
 		};
 		let Some(wire) = self.wire_path_from_input(input, graph_wire_style, dashed, network_path) else {
-			log::error!("Could not load wire path from input");
+			log::warn!("Could not load wire path from input");
 			return;
 		};
 		match input {
@@ -2444,7 +2490,7 @@ impl NodeNetworkInterface {
 
 	fn try_load_node_click_targets(&mut self, node_id: &NodeId, network_path: &[NodeId]) {
 		let Some(node_metadata) = self.node_metadata(node_id, network_path) else {
-			log::error!("Could not get nested node_metadata in node_click_targets");
+			log::warn!("Could not get nested node_metadata in node_click_targets");
 			return;
 		};
 		if !node_metadata.transient_metadata.click_targets.is_loaded() {
@@ -4993,7 +5039,7 @@ impl NodeNetworkInterface {
 
 		for node_id in nodes_to_shift {
 			let Some(node_to_shift_metadata) = self.node_metadata_mut(&node_id, network_path) else {
-				log::error!("Could not get node metadata for node {node_id} in set_layer_position");
+				log::warn!("Could not get node metadata for node {node_id} in set_layer_position");
 				continue;
 			};
 			match &mut node_to_shift_metadata.persistent_metadata.node_type_metadata {
@@ -5048,8 +5094,8 @@ impl NodeNetworkInterface {
 		if direction == Direction::Up && shift_without_push {
 			for node_id in &node_ids {
 				let Some(node_metadata) = self.node_metadata(node_id, network_path) else {
-					log::error!("Could not get node metadata for node {node_id} in shift_selected_nodes");
-					return;
+					log::warn!("Could not get node metadata for node {node_id} in shift_selected_nodes. Skipping this node.");
+					continue;
 				};
 				if let NodeTypePersistentMetadata::Layer(layer_metadata) = &node_metadata.persistent_metadata.node_type_metadata
 					&& let LayerPosition::Stack(offset) = layer_metadata.position

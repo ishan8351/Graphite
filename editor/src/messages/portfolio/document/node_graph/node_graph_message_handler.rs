@@ -1667,10 +1667,10 @@ impl<'a> MessageHandler<NodeGraphMessage, NodeGraphMessageContext<'a>> for NodeG
 
 				let mut nodes = Vec::new();
 				for node_id in &self.frontend_nodes {
-					let Some(node_bbox) = network_interface.node_bounding_box(node_id, breadcrumb_network_path) else {
-						log::error!("Could not get bbox for node: {node_id:?}");
-						continue;
-					};
+                    let Some(node_bbox) = network_interface.node_bounding_box(node_id, breadcrumb_network_path) else {
+                        log::warn!("Could not get bbox for node: {node_id:?}. Skipping overlay.");
+                        continue;
+                    };
 
 					if node_bbox[1].x >= document_bbox[0].x && node_bbox[0].x <= document_bbox[1].x && node_bbox[1].y >= document_bbox[0].y && node_bbox[0].y <= document_bbox[1].y {
 						nodes.push(*node_id);
@@ -2694,95 +2694,146 @@ impl NodeGraphMessageHandler {
 		Some(NodeGraphErrorDiagnostic { position, error })
 	}
 
-	fn update_layer_panel(network_interface: &NodeNetworkInterface, selection_network_path: &[NodeId], collapsed: &CollapsedLayers, layers_panel_open: bool, responses: &mut VecDeque<Message>) {
-		if !layers_panel_open {
-			return;
-		}
+	fn update_layer_panel(network_interface: &mut NodeNetworkInterface, selection_network_path: &[NodeId], collapsed: &CollapsedLayers, layers_panel_open: bool, responses: &mut VecDeque<Message>) {
+        if !layers_panel_open {
+            return;
+        }
 
-		let selected_layers = network_interface
-			.selected_nodes()
-			.selected_layers(network_interface.document_metadata())
-			.map(|layer| layer.to_node())
-			.collect::<HashSet<_>>();
+        let selected_layers = network_interface
+            .selected_nodes()
+            .selected_layers(network_interface.document_metadata())
+            .map(|layer| layer.to_node())
+            .collect::<HashSet<_>>();
 
-		let mut ancestors_of_selected = HashSet::new();
-		let mut descendants_of_selected = HashSet::new();
-		for selected_layer in &selected_layers {
-			for ancestor in LayerNodeIdentifier::new(*selected_layer, network_interface).ancestors(network_interface.document_metadata()) {
-				if ancestor != LayerNodeIdentifier::ROOT_PARENT && ancestor.to_node() != *selected_layer {
-					ancestors_of_selected.insert(ancestor.to_node());
-				}
-			}
-			for descendant in LayerNodeIdentifier::new(*selected_layer, network_interface).descendants(network_interface.document_metadata()) {
-				descendants_of_selected.insert(descendant.to_node());
-			}
-		}
+        let mut ancestors_of_selected = HashSet::new();
+        let mut descendants_of_selected = HashSet::new();
+        for selected_layer in &selected_layers {
+            for ancestor in LayerNodeIdentifier::new(*selected_layer, network_interface).ancestors(network_interface.document_metadata()) {
+                if ancestor != LayerNodeIdentifier::ROOT_PARENT && ancestor.to_node() != *selected_layer {
+                    ancestors_of_selected.insert(ancestor.to_node());
+                }
+            }
+            for descendant in LayerNodeIdentifier::new(*selected_layer, network_interface).descendants(network_interface.document_metadata()) {
+                descendants_of_selected.insert(descendant.to_node());
+            }
+        }
 
-		for (&node_id, node_metadata) in &network_interface.document_network_metadata().persistent_metadata.node_metadata {
-			if node_metadata.persistent_metadata.is_layer() {
-				let layer = LayerNodeIdentifier::new(node_id, network_interface);
+        let layer_nodes: Vec<NodeId> = network_interface
+            .document_network_metadata()
+            .persistent_metadata
+            .node_metadata
+            .iter()
+            .filter(|(_, meta)| meta.persistent_metadata.is_layer())
+            .map(|(&id, _)| id)
+            .collect();
 
-				let children_allowed =
-						// The layer has other layers as children along the secondary input's horizontal flow
-						layer.has_children(network_interface.document_metadata())
-						|| (
-							// Check if the last node in the chain has an exposed left input
-							network_interface.upstream_flow_back_from_nodes(vec![node_id], &[], network_interface::FlowType::HorizontalFlow).last().is_some_and(|node_id|
-								network_interface.document_node(&node_id, &[]).map_or_else(||{log::error!("Could not get node {node_id} in update_layer_panel"); false}, |node| {
-									if network_interface.is_layer(&node_id, &[]) {
-										node.inputs.iter().filter(|input| input.is_exposed()).nth(1).is_some_and(|input| input.as_value().is_some())
-									} else {
-										node.inputs.iter().filter(|input| input.is_exposed()).nth(0).is_some_and(|input| input.as_value().is_some())
-									}
-								}))
-						);
+        let mut processed_nodes = std::collections::HashSet::new();
 
-				let parents_visible = layer.ancestors(network_interface.document_metadata()).filter(|&ancestor| ancestor != layer).all(|layer| {
-					if layer != LayerNodeIdentifier::ROOT_PARENT {
-						network_interface.document_node(&layer.to_node(), &[]).map(|node| node.visible).unwrap_or_default()
-					} else {
-						true
-					}
-				});
+        for layer_id in layer_nodes {
+            if !processed_nodes.insert(layer_id) {
+                continue;
+            }
 
-				let parents_unlocked: bool = layer.ancestors(network_interface.document_metadata()).filter(|&ancestor| ancestor != layer).all(|layer| {
-					if layer != LayerNodeIdentifier::ROOT_PARENT {
-						!network_interface.is_locked(&layer.to_node(), &[])
-					} else {
-						true
-					}
-				});
+            let layer = LayerNodeIdentifier::new(layer_id, network_interface);
 
-				let clippable = layer.can_be_clipped(network_interface.document_metadata());
+            let children_allowed = layer.has_children(network_interface.document_metadata())
+                || (network_interface
+                    .upstream_flow_back_from_nodes(vec![layer_id], &[], network_interface::FlowType::HorizontalFlow)
+                    .last()
+                    .is_some_and(|upstream_id| {
+                        network_interface.document_node(&upstream_id, &[]).is_some_and(|node| {
+                            if network_interface.is_layer(&upstream_id, &[]) {
+                                node.inputs.iter().filter(|input| input.is_exposed()).nth(1).is_some_and(|input| input.as_value().is_some())
+                            } else {
+                                node.inputs.iter().filter(|input| input.is_exposed()).nth(0).is_some_and(|input| input.as_value().is_some())
+                            }
+                        })
+                    }));
 
-				let data = LayerPanelEntry {
-					id: node_id,
-					implementation_name: network_interface.implementation_name(&node_id, &[]),
-					icon_name: network_interface.is_artboard(&node_id, &[]).then(|| "Artboard".to_string()),
-					alias: network_interface.display_name(&node_id, &[]),
-					in_selected_network: selection_network_path.is_empty(),
-					children_allowed,
-					children_present: layer.has_children(network_interface.document_metadata()),
-					expanded: layer.has_children(network_interface.document_metadata()) && !collapsed.0.contains(&layer),
-					depth: layer.ancestors(network_interface.document_metadata()).count() as u32 - 1,
-					visible: network_interface.is_visible(&node_id, &[]),
-					parents_visible,
-					unlocked: !network_interface.is_locked(&node_id, &[]),
-					parents_unlocked,
-					parent_id: layer
-						.parent(network_interface.document_metadata())
-						.and_then(|parent| if parent != LayerNodeIdentifier::ROOT_PARENT { Some(parent.to_node()) } else { None }),
-					selected: selected_layers.contains(&node_id),
-					ancestor_of_selected: ancestors_of_selected.contains(&node_id),
-					descendant_of_selected: descendants_of_selected.contains(&node_id),
-					clipped: get_clip_mode(layer, network_interface).unwrap_or(false) && clippable,
-					clippable,
-				};
-				responses.add(FrontendMessage::UpdateDocumentLayerDetails { data });
-			}
-		}
-	}
+            // FETCH MODIFIERS HERE FIRST
+            let modifiers = network_interface.get_downstream_modifiers(layer_id, &[]);
 
+            // Check if it has layer children OR modifier children
+            let children_present = layer.has_children(network_interface.document_metadata()) || !modifiers.is_empty();
+            let expanded = children_present && !collapsed.0.contains(&layer);
+            let depth = layer.ancestors(network_interface.document_metadata()).count() as u32 - 1;
+
+            let parents_visible = layer
+                .ancestors(network_interface.document_metadata())
+                .filter(|&ancestor| ancestor != layer)
+                .all(|l| l == LayerNodeIdentifier::ROOT_PARENT || network_interface.document_node(&l.to_node(), &[]).map(|n| n.visible).unwrap_or_default());
+
+            let parents_unlocked = layer
+                .ancestors(network_interface.document_metadata())
+                .filter(|&ancestor| ancestor != layer)
+                .all(|l| l == LayerNodeIdentifier::ROOT_PARENT || !network_interface.is_locked(&l.to_node(), &[]));
+
+            let clippable = layer.can_be_clipped(network_interface.document_metadata());
+            let clipped = get_clip_mode(layer, network_interface).unwrap_or(false) && clippable;
+            let parent_id = layer
+                .parent(network_interface.document_metadata())
+                .and_then(|parent| if parent != LayerNodeIdentifier::ROOT_PARENT { Some(parent.to_node()) } else { None });
+
+            let in_selected_network = selection_network_path.is_empty();
+
+            let layer_data = LayerPanelEntry {
+                id: layer_id,
+                implementation_name: network_interface.implementation_name(&layer_id, &[]),
+                icon_name: network_interface.is_artboard(&layer_id, &[]).then(|| "Artboard".to_string()),
+                alias: network_interface.display_name(&layer_id, &[]),
+                in_selected_network,
+                children_allowed,
+                children_present,
+                expanded,
+                depth,
+                visible: network_interface.is_visible(&layer_id, &[]),
+                parents_visible,
+                unlocked: !network_interface.is_locked(&layer_id, &[]),
+                parents_unlocked,
+                parent_id,
+                selected: selected_layers.contains(&layer_id) || network_interface.selected_nodes().0.contains(&layer_id),
+                ancestor_of_selected: ancestors_of_selected.contains(&layer_id),
+                descendant_of_selected: descendants_of_selected.contains(&layer_id),
+                clipped,
+                clippable,
+                is_layer: true,
+            };
+
+            responses.add(FrontendMessage::UpdateDocumentLayerDetails { data: layer_data });
+
+            // NOW PROCESS MODIFIERS
+            for mod_id in modifiers {
+                if !processed_nodes.insert(mod_id) {
+                    continue;
+                }
+
+                let mod_data = LayerPanelEntry {
+                    id: mod_id,
+                    implementation_name: network_interface.implementation_name(&mod_id, &[]),
+                    icon_name: Some("Node".to_string()),
+                    alias: network_interface.display_name(&mod_id, &[]),
+                    in_selected_network,
+                    children_allowed: false,
+                    children_present: false,
+                    expanded: false,
+                    depth: depth + 1, // Modifiers are 1 level deeper conceptually
+                    visible: network_interface.is_visible(&mod_id, &[]),
+                    parents_visible,
+                    unlocked: !network_interface.is_locked(&mod_id, &[]),
+                    parents_unlocked,
+                    parent_id: Some(layer_id),
+                    selected: network_interface.selected_nodes().0.contains(&mod_id),
+                    ancestor_of_selected: false,
+                    descendant_of_selected: false,
+                    clipped: false,
+                    clippable: false,
+                    is_layer: false,
+                };
+
+                responses.add(FrontendMessage::UpdateDocumentLayerDetails { data: mod_data });
+            }
+        }
+    }
 	fn update_node_graph_hints(&self, responses: &mut VecDeque<Message>) {
 		// A wire is in progress and its start and end connectors are set
 		let wiring = self.wire_in_progress_from_connector.is_some();

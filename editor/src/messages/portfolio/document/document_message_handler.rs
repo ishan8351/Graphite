@@ -315,7 +315,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 			DocumentMessage::ClearLayersPanel => {
 				// Send an empty layer list
 				if layers_panel_open {
-					let layer_structure = Self::default().build_layer_structure(LayerNodeIdentifier::ROOT_PARENT);
+					let layer_structure = self.build_layer_structure(LayerNodeIdentifier::ROOT_PARENT);
 					responses.add(FrontendMessage::UpdateDocumentLayerStructure { layer_structure });
 				}
 
@@ -367,6 +367,10 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				responses.add(DocumentMessage::EndTransaction);
 			}
 			DocumentMessage::DeleteSelectedLayers => {
+				if self.network_interface.selected_nodes().0.is_empty() {
+					return;
+				}
+
 				responses.add(NodeGraphMessage::DeleteSelectedNodes { delete_children: true });
 			}
 			DocumentMessage::DeselectAllLayers => {
@@ -937,37 +941,48 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				responses.add(GraphOperationMessage::ClipModeToggle { layer });
 			}
 			DocumentMessage::SelectLayer { id, ctrl, shift } => {
-				let layer = LayerNodeIdentifier::new(id, &self.network_interface);
-
 				let mut nodes = vec![];
 
-				// If we have shift pressed and a layer already selected then fill the range
-				if let Some(last_selected) = self.layer_range_selection_reference.filter(|_| shift) {
-					if last_selected == LayerNodeIdentifier::ROOT_PARENT {
-						log::error!("ROOT_PARENT cannot be selected in SelectLayer");
-						return;
-					}
+				if self.network_interface.is_layer(&id, &[]) {
+					let layer = LayerNodeIdentifier::new(id, &self.network_interface);
 
-					nodes.push(last_selected.to_node());
-					nodes.push(id);
+					if let Some(last_selected) = self.layer_range_selection_reference.filter(|_| shift) {
+						if last_selected == LayerNodeIdentifier::ROOT_PARENT {
+							log::error!("ROOT_PARENT cannot be selected in SelectLayer");
+							return;
+						}
 
-					// Fill the selection range
-					self.metadata()
-						.all_layers()
-						.skip_while(|&node| node != layer && node != last_selected)
-						.skip(1)
-						.take_while(|&node| node != layer && node != last_selected)
-						.for_each(|node| {
-							if node == LayerNodeIdentifier::ROOT_PARENT {
-								log::error!("ROOT_PARENT should not exist in all_layers")
+						nodes.push(last_selected.to_node());
+						nodes.push(id);
+
+						self.metadata()
+							.all_layers()
+							.skip_while(|&node| node != layer && node != last_selected)
+							.skip(1)
+							.take_while(|&node| node != layer && node != last_selected)
+							.for_each(|node| {
+								if node == LayerNodeIdentifier::ROOT_PARENT {
+									log::error!("ROOT_PARENT should not exist in all_layers")
+								} else {
+									nodes.push(node.to_node())
+								}
+							});
+					} else {
+						if ctrl {
+							if self.network_interface.selected_nodes().selected_layers_contains(layer, self.metadata()) {
+								responses.add_front(NodeGraphMessage::SelectedNodesRemove { nodes: vec![id] });
 							} else {
-								nodes.push(node.to_node())
+								responses.add_front(NodeGraphMessage::SelectedNodesAdd { nodes: vec![id] });
 							}
-						});
+							responses.add(EventMessage::SelectionChanged);
+						} else {
+							nodes.push(id);
+						}
+						self.layer_range_selection_reference = Some(layer);
+					}
 				} else {
 					if ctrl {
-						// Toggle selection when holding ctrl
-						if self.network_interface.selected_nodes().selected_layers_contains(layer, self.metadata()) {
+						if self.network_interface.selected_nodes().0.contains(&id) {
 							responses.add_front(NodeGraphMessage::SelectedNodesRemove { nodes: vec![id] });
 						} else {
 							responses.add_front(NodeGraphMessage::SelectedNodesAdd { nodes: vec![id] });
@@ -976,14 +991,10 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 					} else {
 						nodes.push(id);
 					}
-
-					// Set our last selection reference
-					self.layer_range_selection_reference = Some(layer);
+					self.layer_range_selection_reference = None;
 				}
 
-				// Don't create messages for empty operations
 				if !nodes.is_empty() {
-					// Add or set our selected layers
 					if ctrl {
 						responses.add_front(NodeGraphMessage::SelectedNodesAdd { nodes });
 					} else {
@@ -1436,7 +1447,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 		common.extend(actions!(DocumentMessageDiscriminant::SaveDocumentAs));
 
 		// Additional actions if there are any selected layers
-		if self.network_interface.selected_nodes().selected_layers(self.metadata()).next().is_some() {
+		if !self.network_interface.selected_nodes().0.is_empty() {
 			let mut select = actions!(DocumentMessageDiscriminant;
 				DeleteSelectedLayers,
 				DuplicateSelectedLayers,
@@ -1693,22 +1704,46 @@ impl DocumentMessageHandler {
 	}
 
 	/// Recursively builds the layer structure tree for a folder.
-	fn build_layer_structure(&self, folder: LayerNodeIdentifier) -> Vec<LayerStructureEntry> {
-		folder
-			.children(self.metadata())
-			.map(|layer_node| {
-				let children = if layer_node.has_children(self.metadata()) && !self.collapsed.0.contains(&layer_node) {
-					self.build_layer_structure(layer_node)
-				} else {
-					Vec::new()
-				};
-				LayerStructureEntry {
-					layer_id: layer_node.to_node(),
-					children,
-				}
-			})
-			.collect()
+	fn build_layer_structure(&mut self, folder: LayerNodeIdentifier) -> Vec<LayerStructureEntry> {
+		let mut seen_modifiers = std::collections::HashSet::new();
+		self.build_layer_structure_impl(folder, &mut seen_modifiers)
 	}
+
+	fn build_layer_structure_impl(&mut self, folder: LayerNodeIdentifier, seen_modifiers: &mut std::collections::HashSet<NodeId>) -> Vec<LayerStructureEntry> {
+        let mut structure = Vec::new();
+
+        let folder_children: Vec<_> = folder.children(self.metadata()).collect();
+
+        for layer_node in folder_children {
+            // 1. Get the actual layer children first into a mutable vector
+            let mut layer_children = if layer_node.has_children(self.metadata()) && !self.collapsed.0.contains(&layer_node) {
+                self.build_layer_structure_impl(layer_node, seen_modifiers)
+            } else {
+                Vec::new()
+            };
+
+            // 2. Fetch the downstream modifiers
+            let downstream_mods = self.network_interface.get_downstream_modifiers(layer_node.to_node(), &[]);
+            
+            // 3. Push the modifiers INTO the layer_children array
+            for mod_node_id in downstream_mods {
+                if seen_modifiers.insert(mod_node_id) {
+                    layer_children.push(LayerStructureEntry {
+                        layer_id: mod_node_id,
+                        children: Vec::new(),
+                    });
+                }
+            }
+
+            // 4. Finally, push the layer itself into the main structure with its newly combined children
+            structure.push(LayerStructureEntry {
+                layer_id: layer_node.to_node(),
+                children: layer_children,
+            });
+        }
+
+        structure
+    }
 
 	pub fn undo_with_history(&mut self, viewport: &ViewportMessageHandler, responses: &mut VecDeque<Message>) {
 		let Some(previous_network) = self.undo(viewport, responses) else { return };
@@ -1979,100 +2014,111 @@ impl DocumentMessageHandler {
 	}
 
 	/// Helper method for MoveSelectedLayersTo message.
-	/// Handles moving selected layers to a new parent with proper transform preservation.
-	fn handle_move_selected_layers_to(&mut self, parent: LayerNodeIdentifier, insert_index: usize, responses: &mut VecDeque<Message>) {
-		if !self.selection_network_path.is_empty() {
-			log::error!("Moving selected layers is only supported for the Document Network");
-			return;
-		}
+    /// Handles moving selected layers to a new parent with proper transform preservation.
+    fn handle_move_selected_layers_to(&mut self, parent: LayerNodeIdentifier, insert_index: usize, responses: &mut VecDeque<Message>) {
+        if !self.selection_network_path.is_empty() {
+            log::error!("Moving selected layers is only supported for the Document Network");
+            return;
+        }
 
-		// Disallow trying to insert into self.
-		if self
-			.network_interface
-			.selected_nodes()
-			.selected_layers(self.metadata())
-			.any(|layer| parent.ancestors(self.metadata()).any(|ancestor| ancestor == layer))
-		{
-			return;
-		}
-		// Artboards can only have `ROOT_PARENT` as the parent.
-		let any_artboards = self
-			.network_interface
-			.selected_nodes()
-			.selected_layers(self.metadata())
-			.any(|layer| self.network_interface.is_artboard(&layer.to_node(), &self.selection_network_path));
-		if any_artboards && parent != LayerNodeIdentifier::ROOT_PARENT {
-			return;
-		}
+        // Disallow trying to insert into self.
+        if self
+            .network_interface
+            .selected_nodes()
+            .selected_layers(self.metadata())
+            .any(|layer| parent.ancestors(self.metadata()).any(|ancestor| ancestor == layer))
+        {
+            return;
+        }
+        // Artboards can only have `ROOT_PARENT` as the parent.
+        let any_artboards = self
+            .network_interface
+            .selected_nodes()
+            .selected_layers(self.metadata())
+            .any(|layer| self.network_interface.is_artboard(&layer.to_node(), &self.selection_network_path));
+        if any_artboards && parent != LayerNodeIdentifier::ROOT_PARENT {
+            return;
+        }
 
-		// Non-artboards cannot be put at the top level if artboards also exist there
-		let selected_any_non_artboards = self
-			.network_interface
-			.selected_nodes()
-			.selected_layers(self.metadata())
-			.any(|layer| !self.network_interface.is_artboard(&layer.to_node(), &self.selection_network_path));
+        // Non-artboards cannot be put at the top level if artboards also exist there
+        let selected_any_non_artboards = self
+            .network_interface
+            .selected_nodes()
+            .selected_layers(self.metadata())
+            .any(|layer| !self.network_interface.is_artboard(&layer.to_node(), &self.selection_network_path));
 
-		let top_level_artboards = LayerNodeIdentifier::ROOT_PARENT
-			.children(self.metadata())
-			.any(|layer| self.network_interface.is_artboard(&layer.to_node(), &self.selection_network_path));
+        let top_level_artboards = LayerNodeIdentifier::ROOT_PARENT
+            .children(self.metadata())
+            .any(|layer| self.network_interface.is_artboard(&layer.to_node(), &self.selection_network_path));
 
-		if selected_any_non_artboards && parent == LayerNodeIdentifier::ROOT_PARENT && top_level_artboards {
-			return;
-		}
+        if selected_any_non_artboards && parent == LayerNodeIdentifier::ROOT_PARENT && top_level_artboards {
+            return;
+        }
 
-		let layers_to_move = self.network_interface.shallowest_unique_layers_sorted(&self.selection_network_path);
-		// Offset the index for layers to move that are below another layer to move. For example when moving 1 and 2 between 3 and 4, 2 should be inserted at the same index as 1 since 1 is moved first.
-		let layers_to_move_with_insert_offset = layers_to_move
-			.iter()
-			.map(|layer| {
-				if layer.parent(self.metadata()) != Some(parent) {
-					return (*layer, 0);
-				}
+        let layers_to_move = self.network_interface.shallowest_unique_layers_sorted(&self.selection_network_path);
+        // Offset the index for layers to move that are below another layer to move.
+        let layers_to_move_with_insert_offset = layers_to_move
+            .iter()
+            .map(|layer| {
+                if layer.parent(self.metadata()) != Some(parent) {
+                    return (*layer, 0);
+                }
 
-				let upstream_selected_siblings = layer
-					.downstream_siblings(self.network_interface.document_metadata())
-					.filter(|sibling| {
-						sibling != layer
-							&& layers_to_move.iter().any(|layer| {
-								layer == sibling
-									&& layer
-										.parent(self.metadata())
-										.is_some_and(|parent| parent.children(self.metadata()).position(|child| child == *layer) < Some(insert_index))
-							})
-					})
-					.count();
-				(*layer, upstream_selected_siblings)
-			})
-			.collect::<Vec<_>>();
+                let upstream_selected_siblings = layer
+                    .downstream_siblings(self.network_interface.document_metadata())
+                    .filter(|sibling| {
+                        sibling != layer
+                            && layers_to_move.iter().any(|layer| {
+                                layer == sibling
+                                    && layer
+                                        .parent(self.metadata())
+                                        .is_some_and(|parent| parent.children(self.metadata()).position(|child| child == *layer) < Some(insert_index))
+                            })
+                    })
+                    .count();
+                (*layer, upstream_selected_siblings)
+            })
+            .collect::<Vec<_>>();
 
-		responses.add(DocumentMessage::AddTransaction);
+        responses.add(DocumentMessage::AddTransaction);
 
-		for (layer_index, (layer_to_move, insert_offset)) in layers_to_move_with_insert_offset.into_iter().enumerate() {
-			responses.add(NodeGraphMessage::MoveLayerToStack {
-				layer: layer_to_move,
-				parent,
-				insert_index: insert_index + layer_index - insert_offset,
-			});
+        for (layer_index, (layer_to_move, insert_offset)) in layers_to_move_with_insert_offset.into_iter().enumerate() {
+            
+            // CHECK IF IT IS A LAYER OR A MODIFIER
+            let is_layer = self.network_interface.is_layer(&layer_to_move.to_node(), &self.selection_network_path);
 
-			if layer_to_move.parent(self.metadata()) != Some(parent) {
-				// TODO: Fix this so it works when dragging a layer into a group parent which has a Transform node, which used to work before #2689 caused this regression by removing the empty vector table row.
-				// TODO: See #2688 for this issue.
-				let layer_local_transform = self.network_interface.document_metadata().transform_to_viewport(layer_to_move);
-				let undo_transform = self.network_interface.document_metadata().transform_to_viewport(parent).inverse();
-				let transform = undo_transform * layer_local_transform;
+            if is_layer {
+                // BEHAVIOR FOR NORMAL LAYERS: Stack vertically
+                responses.add(NodeGraphMessage::MoveLayerToStack {
+                    layer: layer_to_move,
+                    parent,
+                    insert_index: insert_index + layer_index - insert_offset,
+                });
 
-				responses.add(GraphOperationMessage::TransformSet {
-					layer: layer_to_move,
-					transform,
-					transform_in: TransformIn::Local,
-					skip_rerender: false,
-				});
-			}
-		}
+                if layer_to_move.parent(self.metadata()) != Some(parent) {
+                    let layer_local_transform = self.network_interface.document_metadata().transform_to_viewport(layer_to_move);
+                    let undo_transform = self.network_interface.document_metadata().transform_to_viewport(parent).inverse();
+                    let transform = undo_transform * layer_local_transform;
 
-		responses.add(NodeGraphMessage::RunDocumentGraph);
-		responses.add(NodeGraphMessage::SendGraph);
-	}
+                    responses.add(GraphOperationMessage::TransformSet {
+                        layer: layer_to_move,
+                        transform,
+                        transform_in: TransformIn::Local,
+                        skip_rerender: false,
+                    });
+                }
+            } else {
+                // BEHAVIOR FOR MINI-LAYERS (MODIFIERS): Wire horizontally into the chain
+                responses.add(NodeGraphMessage::MoveNodeToChainStart {
+                    node_id: layer_to_move.to_node(),
+                    parent,
+                });
+            }
+        }
+
+        responses.add(NodeGraphMessage::RunDocumentGraph);
+        responses.add(NodeGraphMessage::SendGraph);
+    }
 
 	/// Helper method for NudgeSelectedLayers message.
 	/// Handles keyboard nudging of selected layers with optional resize mode.

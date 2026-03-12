@@ -47,6 +47,8 @@ pub struct LayerPanelEntry {
 	pub descendant_of_selected: bool,
 	pub clipped: bool,
 	pub clippable: bool,
+	#[serde(rename = "isLayer")]
+	pub is_layer: bool,
 }
 
 /// IMPORTANT: the same node may appear multiple times.

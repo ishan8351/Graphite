@@ -22,6 +22,7 @@
 		bottomLayer: boolean;
 		editingName: boolean;
 		entry: LayerPanelEntry;
+		visualDepth: number;
 	};
 
 	type DraggingData = {
@@ -497,29 +498,29 @@
 		const layerWithNameBeingEdited = layers.find((layer: LayerListingInfo) => layer.editingName);
 		const layerIdWithNameBeingEdited = layerWithNameBeingEdited?.entry.id;
 
-		// Clear the layer hierarchy before rebuilding it
-		layers = [];
+		const newLayers: LayerListingInfo[] = [];
 
-		// Build the new layer hierarchy
-		const recurse = (children: LayerStructureEntry[]) => {
+		const recurse = (children: LayerStructureEntry[], renderDepth: number) => {
 			children.forEach((item, index) => {
 				const mapping = layerCache.get(String(item.layerId));
 				if (mapping) {
-					mapping.id = item.layerId;
-					layers.push({
+					newLayers.push({
 						folderIndex: index,
 						bottomLayer: index === children.length - 1,
 						entry: mapping,
+						visualDepth: renderDepth,
 						editingName: layerIdWithNameBeingEdited === item.layerId,
 					});
 				}
 
-				// Call self recursively if there are any children
-				if (item.children.length >= 1) recurse(item.children);
+				if (item.children.length >= 1) {
+					recurse(item.children, renderDepth + 1);
+				}
 			});
 		};
-		recurse(layerStructure);
-		layers = layers;
+
+		recurse(layerStructure, 0);
+		layers = newLayers;
 	}
 
 	function updateLayerInTree(targetId: bigint, targetLayer: LayerPanelEntry) {
@@ -551,7 +552,7 @@
 			on:dragover={fileDragOver}
 			on:drop={fileDrop}
 		>
-			{#each layers as listing, index}
+			{#each layers as listing, index (listing.entry.id)}
 				{@const selected = fakeHighlightOfNotYetSelectedLayerBeingDragged !== undefined ? fakeHighlightOfNotYetSelectedLayerBeingDragged === listing.entry.id : listing.entry.selected}
 				<LayoutRow
 					class="layer"
@@ -561,8 +562,9 @@
 						"descendant-of-selected": listing.entry.descendantOfSelected,
 						"selected-but-not-in-selected-network": selected && !listing.entry.inSelectedNetwork,
 						"insert-folder": (draggingData?.highlightFolder || false) && draggingData?.insertParentId === listing.entry.id,
+						"mini-layer": !listing.entry.isLayer,
 					}}
-					styles={{ "--layer-indent-levels": `${listing.entry.depth - 1}` }}
+					styles={{ "--layer-indent-levels": `${listing.visualDepth}` }}
 					data-layer
 					data-index={index}
 					on:pointerdown={(e) => layerPointerDown(e, listing)}
@@ -594,14 +596,23 @@
 							tooltipShortcut={$tooltip.altClickShortcut}
 						/>
 					{/if}
-					<div class="thumbnail">
-						{#if $nodeGraph.thumbnails.has(listing.entry.id)}
-							{@html $nodeGraph.thumbnails.get(listing.entry.id)}
-						{/if}
-					</div>
-					{#if listing.entry.iconName}
-						<IconLabel icon={listing.entry.iconName} class="layer-type-icon" tooltipLabel="Artboard" />
+
+					{#if listing.entry.isLayer}
+						<div class="thumbnail">
+							{#if $nodeGraph.thumbnails.has(listing.entry.id)}
+								{@html $nodeGraph.thumbnails.get(listing.entry.id)}
+							{/if}
+						</div>
 					{/if}
+
+					{#if listing.entry.iconName}
+						{#if listing.entry.isLayer}
+							<IconLabel icon={listing.entry.iconName} class="layer-type-icon" tooltipLabel="Artboard" />
+						{:else}
+							<IconLabel icon={listing.entry.iconName} class="mini-layer-icon" tooltipLabel={listing.entry.alias} />
+						{/if}
+					{/if}
+
 					<LayoutRow class="layer-name" on:dblclick={() => onEditLayerName(listing)}>
 						<input
 							data-text-input
@@ -720,6 +731,15 @@
 				height: 32px;
 				margin: 0 4px;
 				padding-left: calc(var(--layer-indent-levels) * 16px);
+
+				&.mini-layer {
+					height: 24px;
+					:global(.mini-layer-icon) {
+						margin-left: 4px;
+						margin-right: 4px;
+						opacity: 0.8;
+					}
+				}
 
 				// Dimming
 				&.selected {
